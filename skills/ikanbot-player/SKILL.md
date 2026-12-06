@@ -234,7 +234,8 @@ pin.
 
 | Path | Role |
 |---|---|
-| `~/.local/bin/ikan-play` | the tool (single Python file, needs `cryptography` for AES) |
+| `~/.local/bin/ikan-play` | the running tool (single Python file, needs `cryptography` for AES) |
+| `skills/ikanbot-player/ikan-play` | repo copy / source of truth; install with `install -m 755 … ~/.local/bin/ikan-play` |
 | `~/.cache/ikan-play/<hash>/NNNN.ts` | cached clean segments |
 | `/etc/hosts` `# BEGIN ikan-cdn-pin` | fast-node pin for `play.ly166.com` |
 | `~/.bashrc` | `alias ikan='ikan-play'` |

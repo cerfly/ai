@@ -4,6 +4,13 @@ All notable changes to the `ikanbot-player` skill. Format follows
 [Keep a Changelog](https://keepachangelog.com/); versions are skill revisions,
 not the version of `ikan-play`.
 
+## [1.2.0] — 2026-12-06
+
+### Added
+- Bundled the engine script `ikan-play` in the skill directory, so the skill is
+  self-contained and restorable (previously only documented, not included).
+- README install instructions; `SKILL.md` files table points at the repo copy.
+
 ## [1.1.0] — 2026-12-06
 
 ### Added

@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""
+ikan-play — smooth playback of ikanbot/ly166 HLS in mpv on a flaky link.
+
+It runs a tiny local HTTP proxy that:
+  * fetches the HLS playlist,
+  * downloads segments ahead of playback, several in parallel (fills your
+    bandwidth better than the browser's one-at-a-time fetching),
+  * strips the fake PNG header each segment carries (real payload is MPEG-TS),
+  * serves everything to mpv from localhost.
+
+Usage:
+  ikan-play                          # default = the Rocky video, launches mpv
+  ikan-play --page 488258            # Rocky II (1979)
+  ikan-play --page https://www.ikanbot.com/play/798848
+  ikan-play --search 洛奇4           # search by title, list page ids
+  ikan-play --m3u8 'https://play.ly166.com:65/.../index.m3u8'
+  ikan-play --start 30:00            # begin at 30 minutes
+  ikan-play --start 1:12:30          # begin at 1h12m30s
+  ikan-play --no-play                # start proxy only, print the URL
+
+Any source works: relative or absolute segment URLs, and AES-128 encrypted
+HLS (decrypted by the proxy) such as the Rocky II source.
+
+Options:
+  --search TITLE  search ikanbot and print matching page ids (no playback)
+  --start TIME    begin playback at TIME (seconds, MM:SS or HH:MM:SS);
+                  the prefetcher jumps there too, no need to wait from 0:00
+  --port N        local port (default 8850)
+  --prefetch N    how many segments ahead to keep downloading (default 24)
+  --workers N     parallel downloads (default 8)
+  --cache DIR     where to store segments (default ~/.cache/ikan-play)
+  --sink NAME     force a PulseAudio sink (default: system default sink).
+                  The player's audio stream is auto-moved to it; this matters
+                  because PulseAudio pins apps to their last sink and a dead
+                  sink freezes playback (video waits on the audio clock).
+
+Seeking inside the player (drag the slider / arrow keys) also works: any
+segment you jump to is fetched on demand, then prefetch resumes from there.
+
+Keep the /etc/hosts pin in place so the proxy talks to the fast China node.
+"""
+import argparse, hashlib, html, json, os, re, sys, threading, time
+import urllib.request, urllib.error, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+DEFAULT_M3U8 = "https://play.ly166.com:65/videos/20250119/678c67ae1672d95e8355c92f/6ag557/index.m3u8"
+
+g = {}          # global state (segments, cache dir, executor, futures, lock, ...)
+
+
+def http_get(url, timeout=90, headers=None, retries=3):
+    h = {"User-Agent": UA}
+    if headers:
+        h.update(headers)
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=h)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:            # noqa: BLE001
+            last = e
+            time.sleep(min(attempt, 5))
+    raise last
+
+
+def resolve_m3u8_from_page(page_url):
+    """Turn an ikanbot /play/<id> URL into the real HLS .m3u8 URL."""
+    html = http_get(page_url).decode("utf-8", "replace")
+    vid = re.search(r'id="current_id"\s+value="([^"]+)"', html)
+    etok = re.search(r'id="e_token"\s+value="([^"]+)"', html)
+    mt = re.search(r'id="mtype"\s+value="([^"]+)"', html)
+    if not (vid and etok):
+        raise RuntimeError("could not find current_id/e_token on page")
+    vid = vid.group(1)
+    etok = etok.group(1)
+    mtype = mt.group(1) if mt else "1"
+    # token = walk the last 4 digits of videoId through e_token
+    e = etok
+    parts = []
+    for ch in vid[-4:]:
+        start = int(ch) % 3 + 1
+        parts.append(e[start:start + 8])
+        e = e[start + 8:]
+    token = "".join(parts)
+    api = urllib.parse.urljoin(page_url, "/api/getResN")
+    api += "?" + urllib.parse.urlencode({"videoId": vid, "mtype": mtype, "token": token})
+    data = json.loads(http_get(api, headers={"Referer": page_url, "X-Requested-With": "XMLHttpRequest"}))
+    if data.get("state") != 1:
+        raise RuntimeError(f"api error: {data}")
+    res = json.loads(data["data"]["list"][0]["resData"])
+    raw = res[0]["url"]
+    return raw.split("$", 1)[1] if "$" in raw else raw
+
+
+def strip_fake_png(data):
+    """Segments start with a tiny 28x28 PNG; the real MPEG-TS follows IEND."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        i = data.find(b"IEND")
+        if i > 0:
+            return data[i + 8:]
+    return data
+
+
+MIN_SEG = 1000          # any real 10s segment is far bigger than this
+
+
+def parse_attrs(s):
+    """Parse an HLS attribute list: METHOD=AES-128,URI="enc.key",IV=0x..."""
+    attrs = {}
+    for m in re.finditer(r'([A-Za-z0-9-]+)=("[^"]*"|[^,]*)', s):
+        k, v = m.group(1), m.group(2)
+        if v.startswith('"') and v.endswith('"'):
+            v = v[1:-1]
+        attrs[k] = v
+    return attrs
+
+
+def parse_iv(s, seq):
+    """IV from the tag (hex) or, if absent, the media sequence number (128-bit BE)."""
+    if s:
+        h = s[2:] if s.lower().startswith("0x") else s
+        return bytes.fromhex(h.zfill(32))[:16]
+    return seq.to_bytes(16, "big")
+
+
+def aes_decrypt(data, key, iv):
+    """AES-128-CBC decrypt with PKCS7 unpadding (HLS AES-128)."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives import padding
+    dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    out = dec.update(data) + dec.finalize()
+    try:
+        unp = padding.PKCS7(128).unpadder()
+        out = unp.update(out) + unp.finalize()
+    except Exception:            # noqa: BLE001 - fall back to manual unpad
+        if out:
+            n = out[-1]
+            if 1 <= n <= 16 and out[-n:] == bytes([n]) * n:
+                out = out[:-n]
+    return out
+
+
+def seg_path(idx):
+    return os.path.join(g["cache"], f"{idx:04d}.ts")
+
+
+def download(idx):
+    """Download one segment (with retries), decrypt/strip, store atomically."""
+    dst = seg_path(idx)
+    if os.path.exists(dst) and os.path.getsize(dst) > MIN_SEG:
+        return dst
+    url = g["segments"][idx]
+    key_idx = g["seg_key"][idx]
+    for attempt in range(1, 5):
+        try:
+            data = http_get(url, timeout=120, retries=1)
+            if key_idx is not None:
+                data = aes_decrypt(data, g["keys"][key_idx], g["seg_iv"][idx])
+            ts = strip_fake_png(data)
+            if len(ts) < MIN_SEG:
+                raise ValueError(f"short segment ({len(ts)} bytes)")
+            tmp = dst + ".part"
+            with open(tmp, "wb") as f:
+                f.write(ts)
+            os.replace(tmp, dst)
+            return dst
+        except Exception as e:            # noqa: BLE001
+            if attempt == 4:
+                raise
+            sys.stderr.write(f"[seg {idx}] retry {attempt}: {e}\n")
+            time.sleep(attempt)
+    return dst
+
+
+def ensure_window(start, count):
+    with g["lock"]:
+        end = min(start + count, len(g["segments"]))
+        for i in range(max(0, start), end):
+            if os.path.exists(seg_path(i)):
+                continue
+            if i in g["futures"]:
+                continue
+            g["futures"][i] = g["executor"].submit(download, i)
+
+
+def wait_segment(idx):
+    dst = seg_path(idx)
+    if os.path.exists(dst) and os.path.getsize(dst) > MIN_SEG:
+        return dst
+    ensure_window(idx, g["prefetch"])
+    with g["lock"]:
+        f = g["futures"].get(idx)
+    if f is None:
+        f = g["executor"].submit(download, idx)
+    return f.result()            # blocks until this segment is ready
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):        # keep console quiet
+        pass
+
+    def do_HEAD(self):
+        self.handle_req(head=True)
+
+    def do_GET(self):
+        self.handle_req(head=False)
+
+    def _send(self, code, body=b"", ctype="application/octet-stream", head=False, extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Accept-Ranges", "bytes")
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+
+    def _send_file(self, path, head=False):
+        size = os.path.getsize(path)
+        rng = self.headers.get("Range")
+        with open(path, "rb") as f:
+            data = f.read()
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng)
+            if m:
+                a = int(m.group(1)) if m.group(1) else 0
+                b = int(m.group(2)) if m.group(2) else size - 1
+                b = min(b, size - 1)
+                chunk = data[a:b + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                if not head:
+                    self.wfile.write(chunk)
+                return
+        self._send(200, data, "video/mp2t", head)
+
+    def handle_req(self, head=False):
+        path = urllib.parse.urlparse(self.path).path
+        if g.get("debug"):
+            sys.stderr.write(f"[req {self.command}] {path} range={self.headers.get('Range')}\n")
+            sys.stderr.flush()
+        try:
+            if path in ("/", "/play.m3u8", "/index.m3u8"):
+                self._send(200, g["local_m3u8"].encode(), "application/vnd.apple.mpegurl", head)
+            elif path.startswith("/seg/"):
+                name = path[len("/seg/"):]
+                idx = int(name.split(".", 1)[0])
+                self._send_file(wait_segment(idx), head)
+            else:
+                self._send(404, b"not found", "text/plain", head)
+        except Exception as e:            # noqa: BLE001
+            sys.stderr.write(f"[proxy] {path}: {e}\n")
+            try:
+                self._send(502, str(e).encode(), "text/plain", head)
+            except Exception:
+                pass
+
+
+def build_local_m3u8(raw, playlist_url):
+    """Rewrite a playlist for local playback.
+
+    Segment URIs may be relative (Rocky 1) or absolute (Rocky 2), so resolve
+    them with urljoin. AES-128 encrypted playlists (Rocky 2) are decrypted by
+    the proxy, so the key tags are dropped from the local copy. Durations are
+    kept as-is for seek mapping.
+    """
+    out = []
+    idx = 0
+    pending = None
+    media_seq = 0
+    keys = {}           # key URL -> key bytes
+    key_order = []      # key URLs in first-seen order (stable indices)
+    cur_key = None      # (key index, IV string or None) or None
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            out.append(line); continue
+        if s.startswith("#"):
+            if s.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                try:
+                    media_seq = int(s.split(":", 1)[1])
+                except ValueError:
+                    media_seq = 0
+                out.append(line); continue
+            if s.startswith("#EXT-X-KEY:"):
+                attrs = parse_attrs(s.split(":", 1)[1])
+                method = attrs.get("METHOD", "NONE").upper()
+                if method == "NONE":
+                    cur_key = None
+                elif method == "AES-128":
+                    uri = attrs.get("URI", "")
+                    key_url = urllib.parse.urljoin(playlist_url, uri)
+                    if key_url not in keys:
+                        keys[key_url] = http_get(key_url, timeout=60)
+                        key_order.append(key_url)
+                    cur_key = (key_order.index(key_url), attrs.get("IV"))
+                else:
+                    raise SystemExit(f"unsupported HLS encryption: {method}")
+                continue        # proxy decrypts; don't expose the key tag
+            if s.startswith("#EXTINF:"):
+                try:
+                    pending = float(s.split(":", 1)[1].split(",")[0])
+                except ValueError:
+                    pending = None
+            out.append(line); continue
+        # a media segment URI line
+        out.append(f"seg/{idx:04d}.ts")
+        g["segments"].append(urllib.parse.urljoin(playlist_url, s))
+        if cur_key is None:
+            g["seg_key"].append(None)
+        else:
+            g["seg_key"].append(cur_key[0])
+            g["seg_iv"].append(parse_iv(cur_key[1], media_seq + idx))
+        g["durations"].append(pending if pending is not None else 10.0)
+        pending = None
+        idx += 1
+    g["keys"] = [keys[u] for u in key_order]
+    return "\n".join(out) + "\n"
+
+
+def parse_time(s):
+    """'90', '1:30', '1:02:03' -> seconds (float)."""
+    if s is None:
+        return None
+    s = str(s).strip()
+    if not s:
+        return None
+    try:
+        parts = [float(p) for p in s.split(":")]
+    except ValueError:
+        raise SystemExit(f"bad --start value: {s!r} (use seconds, MM:SS or HH:MM:SS)")
+    if len(parts) > 3:
+        raise SystemExit(f"bad --start value: {s!r} (use seconds, MM:SS or HH:MM:SS)")
+    sec = 0.0
+    for p in parts:
+        sec = sec * 60 + p
+    return sec
+
+
+def seg_for_time(t):
+    """Map a playback time in seconds to a segment index."""
+    acc = 0.0
+    for i, d in enumerate(g["durations"]):
+        if acc + d > t:
+            return i
+        acc += d
+    return max(0, len(g["durations"]) - 1)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        import sys as _sys
+        if _sys.exc_info()[0] in (ConnectionResetError, BrokenPipeError):
+            return
+        super().handle_error(request, client_address)
+
+
+PLAYER_APP_HINTS = {
+    "mpv": ["mpv"],
+    "celluloid": ["celluloid"],
+    "vlc": ["vlc"],
+    "ffplay": ["ffplay", "sdl"],
+}
+
+
+def _pactl(args, timeout=5):
+    import subprocess
+    try:
+        return subprocess.run(["pactl"] + args, capture_output=True,
+                              text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+def pulse_default_sink():
+    for line in _pactl(["info"]).splitlines():
+        if line.lower().startswith("default sink:"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def list_sink_inputs():
+    out = _pactl(["list", "sink-inputs"])
+    res, cur = [], None
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("Sink Input #"):
+            if cur:
+                res.append(cur)
+            cur = {"idx": s.split("#", 1)[1].strip(), "sink": None, "app": ""}
+        elif cur is not None:
+            if s.startswith("Sink:"):
+                cur["sink"] = s.split(":", 1)[1].strip()
+            elif s.startswith("application.name ="):
+                cur["app"] = s.split("=", 1)[1].strip().strip('"')
+    if cur:
+        res.append(cur)
+    return res
+
+
+def sink_index(name):
+    if not name:
+        return None
+    for line in _pactl(["list", "sinks", "short"]).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == name:
+            return parts[0]
+    return None
+
+
+def fix_audio_route(player, target, before, seconds=12.0):
+    """PulseAudio pins each app to its *last* sink and won't move a live stream
+    when the default changes. If that old sink is dead/suspended, the player's
+    audio clock freezes and the video stays on one frame. Move the player's new
+    stream(s) onto the real default sink so audio (and video) keeps running."""
+    hints = [h.lower() for h in PLAYER_APP_HINTS.get(player, [player])]
+    target_idx = sink_index(target)
+    end = time.time() + seconds
+    moved = set()
+    while time.time() < end:
+        for si in list_sink_inputs():
+            if si["idx"] in moved or not si["sink"]:
+                continue
+            if target_idx is not None and si["sink"] == target_idx:
+                continue
+            app = (si["app"] or "").lower()
+            if any(h in app for h in hints) or si["idx"] not in before:
+                _pactl(["move-sink-input", si["idx"], target])
+                moved.add(si["idx"])
+                print(f"audio: moved stream {si['idx']} ({si['app'] or '?'}) -> {target}",
+                      flush=True)
+        time.sleep(0.7)
+
+
+def launch_player(url, override=None, start=None, sink=None, debug=False):
+    import shutil, subprocess
+    cmds = {
+        "mpv": ["mpv", url, "--cache=yes", "--cache-secs=300",
+                 "--demuxer-max-bytes=512M", "--demuxer-readahead-secs=300",
+                 "--force-seekable=yes", "--title=ikanbot (smooth proxy)"],
+        "celluloid": ["celluloid", url],
+        "vlc": ["vlc", "--network-caching=30000", "--no-video-title-show", url],
+        "ffplay": ["ffplay", "-infbuf", "-window_title", "ikanbot (smooth proxy)", url],
+    }
+    if start:
+        cmds["mpv"].append(f"--start={start:.3f}")
+        cmds["celluloid"].append(f"--mpv-start={start:.3f}")
+        cmds["vlc"].append(f"--start-time={start:.3f}")
+        cmds["ffplay"][1:1] = ["-ss", f"{start:.3f}"]
+    if debug:
+        ipc = "/tmp/ikan-play-mpv.sock"
+        try:
+            os.unlink(ipc)
+        except OSError:
+            pass
+        cmds["mpv"].append(f"--input-ipc-server={ipc}")
+        cmds["celluloid"].append(f"--mpv-input-ipc-server={ipc}")
+        print(f"(debug) mpv IPC socket: {ipc}", flush=True)
+    order = [override] if override else ["mpv", "celluloid", "vlc", "ffplay"]
+    target_sink = sink or pulse_default_sink()
+    for name in order:
+        if name in cmds and shutil.which(name):
+            print(f"player: {name}", flush=True)
+            env = None
+            if target_sink:
+                # un-suspend the sink and route the new stream there, then keep
+                # nudging it in case PulseAudio stream-restore overrides us.
+                _pactl(["suspend-sink", target_sink, "0"])
+                env = dict(os.environ)
+                env["PULSE_SINK"] = target_sink
+                before = {si["idx"] for si in list_sink_inputs()}
+                threading.Thread(target=fix_audio_route,
+                                 args=(name, target_sink, before),
+                                 daemon=True).start()
+            try:
+                subprocess.run(cmds[name], env=env)
+                return
+            except KeyboardInterrupt:
+                return
+    print("no supported player found. open this URL in any player:\n  " + url,
+          file=sys.stderr)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+
+
+def search_pages(query, limit=20):
+    """Search ikanbot by title; return [(page_id, label), ...] in result order."""
+    url = "https://www.ikanbot.com/search?" + urllib.parse.urlencode({"q": query})
+    page = http_get(url).decode("utf-8", "replace")
+    hits, seen = [], set()
+    for m in re.finditer(r'<a[^>]+href="/play/(\d+)"[^>]*>(.*?)</a>',
+                         page, re.S):
+        pid = m.group(1)
+        if pid in seen:
+            continue
+        text = re.sub(r"<[^>]+>", " ", m.group(2))
+        text = html.unescape(re.sub(r"\s+", " ", text)).strip()
+        if not text:
+            continue
+        seen.add(pid)
+        hits.append((pid, text))
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--page")
+    ap.add_argument("--search", metavar="TITLE", help="search ikanbot by title and list page ids, then exit")
+    ap.add_argument("--m3u8", default=DEFAULT_M3U8)
+    ap.add_argument("--port", type=int, default=8850)
+    ap.add_argument("--prefetch", type=int, default=24)
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--cache", default=os.path.expanduser("~/.cache/ikan-play"))
+    ap.add_argument("--no-play", action="store_true")
+    ap.add_argument("--player", help="force a player: mpv, celluloid, vlc, ffplay")
+    ap.add_argument("--start", help="begin at TIME: seconds, MM:SS or HH:MM:SS")
+    ap.add_argument("--sink", help="PulseAudio sink for audio (default: system default)")
+    ap.add_argument("--debug", action="store_true", help="log every proxy request")
+    args = ap.parse_args()
+    start_sec = parse_time(args.start)
+
+    if args.search:
+        try:
+            hits = search_pages(args.search)
+        except Exception as e:            # noqa: BLE001
+            print(f"search failed: {e}", file=sys.stderr)
+            sys.exit(1)
+        if not hits:
+            print("no results", file=sys.stderr)
+            sys.exit(1)
+        print(f"results for {args.search!r}:")
+        for pid, text in hits:
+            print(f"  {pid:>8}  {text}")
+        print("\nplay with:  ikan-play --page <id>   [--start HH:MM:SS]")
+        return
+
+    m3u8_url = args.m3u8
+    if args.page:
+        page = args.page.strip()
+        if page.isdigit():
+            page = f"https://www.ikanbot.com/play/{page}"
+        elif not page.startswith(("http://", "https://")):
+            page = "https://" + page
+        print("resolving page -> m3u8 ...", flush=True)
+        m3u8_url = resolve_m3u8_from_page(page)
+    print("m3u8:", m3u8_url, flush=True)
+
+    raw = http_get(m3u8_url).decode("utf-8", "replace")
+    base = m3u8_url.rsplit("/", 1)[0] + "/"
+
+    cache = os.path.join(args.cache, hashlib.md5(m3u8_url.encode()).hexdigest()[:12])
+    os.makedirs(cache, exist_ok=True)
+
+    g.update({
+        "base": base,
+        "cache": cache,
+        "segments": [],
+        "seg_key": [],
+        "seg_iv": [],
+        "keys": [],
+        "durations": [],
+        "prefetch": args.prefetch,
+        "lock": threading.Lock(),
+        "executor": ThreadPoolExecutor(max_workers=args.workers),
+        "futures": {},
+        "debug": args.debug,
+    })
+    g["local_m3u8"] = build_local_m3u8(raw, base)
+    if not g["segments"]:
+        print("no segments found in playlist", file=sys.stderr)
+        sys.exit(1)
+    print(f"{len(g['segments'])} segments, cache={cache}", flush=True)
+
+    # warn if the fast-node pin is missing
+    try:
+        with open("/etc/hosts") as f:
+            if "ikan-cdn-pin" not in f.read():
+                print("WARNING: /etc/hosts pin not found; node choice is up to DNS.", flush=True)
+    except OSError:
+        pass
+
+    srv = Server(("127.0.0.1", args.port), Handler)
+    local_url = f"http://127.0.0.1:{args.port}/play.m3u8"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print("proxy:", local_url, flush=True)
+
+    ensure_window(seg_for_time(start_sec or 0), args.prefetch)   # fill buffer from start point
+
+    if args.no_play:
+        print("play with:  %s" % local_url, flush=True)
+        if start_sec:
+            print(f"(start at {start_sec:.1f}s = segment {seg_for_time(start_sec)})", flush=True)
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+        return
+
+    launch_player(local_url, args.player, start_sec, args.sink, args.debug)
+
+
+if __name__ == "__main__":
+    main()

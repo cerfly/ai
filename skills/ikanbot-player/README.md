@@ -57,12 +57,26 @@ pkill -f '^python3 /home/cerfly/.local/bin/ikan-play'
 ikanbot-player/
 ├── SKILL.md       # the actual skill (trigger conditions + full playbook)
 ├── README.md      # this file (for humans; not loaded by the agent)
-└── CHANGELOG.md   # version history
+├── CHANGELOG.md   # version history
+└── ikan-play      # the engine the skill drives (single Python file)
 ```
 
 `SKILL.md` is the only file OpenCode reads. It contains the commands, the frozen
 frame diagnosis, the troubleshooting table, the CDN-pin procedure, and the
 new-source test recipe.
+
+### Install the engine
+
+The repo copy is authoritative; the running copy lives at
+`~/.local/bin/ikan-play` (on `PATH` via the `ikan` alias):
+
+```bash
+install -m 755 skills/ikanbot-player/ikan-play ~/.local/bin/ikan-play
+python3 -m py_compile ~/.local/bin/ikan-play
+```
+
+After editing the repo copy, re-run the install line so the two stay in sync
+(or symlink `~/.local/bin/ikan-play` to the repo file instead).
 
 ## Known page IDs
 
