@@ -4,6 +4,23 @@ All notable changes to the `ikanbot-player` skill. Format follows
 [Keep a Changelog](https://keepachangelog.com/); versions are skill revisions,
 not the version of `ikan-play`.
 
+## [1.3.0] — 2026-12-06
+
+### Added
+- `ikan-play --fullscreen`: start playback fullscreen (`mpv --fs`,
+  `celluloid --mpv-fs`, `vlc --fullscreen`, `ffplay -fs`).
+- `SKILL.md` / `README.md` quick-start and options updated to document
+  `--fullscreen`.
+
+### Changed
+- Documented Chromebook/Crostini (Debian 12) compatibility; made skill wording
+  machine-agnostic and noted that PulseAudio/`pactl` routing is optional when
+  unavailable.
+
+### Verified
+- Chromebook Crostini (Debian 12): page resolve/search, AES-128 HLS proxy,
+  segment decode, `ffplay` playback, and fullscreen `mpv` playback.
+
 ## [1.2.0] — 2026-12-06
 
 ### Added

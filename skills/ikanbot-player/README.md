@@ -1,11 +1,13 @@
 # ikanbot-player
 
-An OpenCode skill for watching movies from **ikanbot.com** smoothly on this
-machine, plus the reasoning behind `~/.local/bin/ikan-play`.
+An OpenCode skill for watching movies from **ikanbot.com** smoothly via
+`~/.local/bin/ikan-play`.
 
 The skill is loaded automatically when you ask to play an ikanbot title, report
 that a video is stuttering or frozen on one frame, or want to jump to a
 timestamp. Codex/OpenCode finds it at `~/.config/opencode/skills/ikanbot-player/`.
+
+Verified on Linux Mint and on a Chromebook (Crostini, Debian 12 container).
 
 ## What it solves
 
@@ -28,18 +30,17 @@ browser stutters because:
 
 ## Requirements
 
-Already satisfied on this machine:
-
 - Python 3 with `cryptography` (AES-128 decryption)
-- A player: `mpv` → `celluloid` → `vlc` → `ffplay` (Celluloid is what's installed)
-- PulseAudio tools: `pactl`
+- A player: `mpv` → `celluloid` → `vlc` → `ffplay` (`mpv` recommended for pause/seek/fullscreen controls)
 - Optional: `ffmpeg`/`ffprobe` for validating a new source
+- Optional (Linux desktop/PulseAudio): `pactl` for automatic audio-sink routing; skipped when unavailable (e.g. some Chromebook/Crostini setups)
 
 ## Quick start
 
 ```bash
 ikan-play --page 482351                 # Rocky III (1982)
 ikan-play --page 482351 --start 45:00   # jump to 45:00
+ikan-play --page 482351 --fullscreen    # fullscreen playback
 ikan-play --search 洛奇4                # list matching page ids
 ikan-play --page 488258 --port 8851     # second movie on another port
 ```

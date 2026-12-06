@@ -1,14 +1,16 @@
 ---
 name: ikanbot-player
-description: "Use ONLY on this machine (linuxmint, user cerfly) when the user wants to watch a movie/TV episode from ikanbot.com / 爱看机器人 / 爱看机器人搜索, or reports video stuttering / pauses / frozen on one frame / 卡顿 / 播不动 / 只出一帧 / no sound while watching, or wants to jump to a timestamp (--start), or asks to play the Rocky series / 洛奇. Drives ~/.local/bin/ikan-play: resolves /play/<id> to the real HLS, prefetch proxy on 127.0.0.1:8850, fake-PNG strip, AES-128 decrypt, fast-CDN /etc/hosts pin, auto audio-sink routing. NOT YouTube (use youtube-summarize) and NOT library sites."
+description: "Use when the user wants to watch a movie/TV episode from ikanbot.com / 爱看机器人 / 爱看机器人搜索, or reports video stuttering / pauses / frozen on one frame / 卡顿 / 播不动 / 只出一帧 / no sound while watching, or wants to jump to a timestamp (--start), or asks to play the Rocky series / 洛奇. Drives ~/.local/bin/ikan-play (verified on linuxmint and Chromebook Crostini/Debian 12): resolves /play/<id> to the real HLS, prefetch proxy on 127.0.0.1:8850, fake-PNG strip, AES-128 decrypt, optional CDN /etc/hosts pin, auto audio-sink routing when PulseAudio/pactl is available. NOT YouTube (use youtube-summarize) and NOT library sites."
 ---
 
 # ikanbot playback (ikan-play)
 
-`~/.local/bin/ikan-play` is the working solution for smooth ikanbot playback on
-this machine. It exists because the site's video CDN (`play.ly166.com`,
-`v.gsuus.com`, `vod.lyhuicheng.com`, …) is slow/flaky, pads every segment with a
-fake PNG header, and some sources are AES-128 encrypted.
+`~/.local/bin/ikan-play` is the working solution for smooth ikanbot playback.
+It exists because the site's video CDN (`play.ly166.com`, `v.gsuus.com`,
+`vod.lyhuicheng.com`, …) is slow/flaky, pads every segment with a fake PNG
+header, and some sources are AES-128 encrypted. Verified on the original
+linuxmint desktop and on a Chromebook (Crostini, Debian 12 container) using
+`mpv`/`ffplay`.
 
 **Reach for this skill when playback stutters. The fix is almost always audio
 routing, not the video pipeline — see "frozen on one frame".**
@@ -18,19 +20,20 @@ routing, not the video pipeline — see "frozen on one frame".**
 ```bash
 ikan-play --page 482351                 # Rocky III (1982), start at 0:00
 ikan-play --page 482351 --start 45:00   # jump to 45 min
+ikan-play --page 482351 --fullscreen    # fullscreen playback
 ikan-play --page 488258 --port 8851     # another movie while one is playing
 ```
 
-`ikan-play` = alias in `~/.bashrc` for `~/.local/bin/ikan-play`. The player is
-auto-picked: **mpv → celluloid → vlc → ffplay** (mpv is not installed; Celluloid
-is used).
+`ikan-play` = `~/.local/bin/ikan-play` (optionally aliased in `~/.bashrc`). The
+player is auto-picked: **mpv → celluloid → vlc → ffplay** (use whichever is
+installed; `mpv` is recommended for pause/seek controls).
 
 Only one proxy can own a given port (default 8850). Before starting another
 movie, stop the old one:
 
 ```bash
-pkill -x celluloid
-pkill -f '^python3 /home/cerfly/.local/bin/ikan-play'
+pkill -x mpv ffplay vlc celluloid 2>/dev/null || true
+pkill -f "$HOME/.local/bin/ikan-play" 2>/dev/null || true
 ```
 
 Detached/background runs don't receive your terminal's Ctrl-C, so use the
@@ -100,6 +103,7 @@ ikan-play --page ID
   --workers N       parallel downloads (default 8)
   --player NAME     mpv | celluloid | vlc | ffplay
   --sink NAME       force a PulseAudio sink (default: system default)
+  --fullscreen      start the player in fullscreen (mpv/celluloid/vlc/ffplay)
   --no-play         start proxy only, print the URL (testing)
   --debug           log every request + expose /tmp/ikan-play-mpv.sock
 ```

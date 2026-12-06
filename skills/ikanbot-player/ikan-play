@@ -446,7 +446,7 @@ def fix_audio_route(player, target, before, seconds=12.0):
         time.sleep(0.7)
 
 
-def launch_player(url, override=None, start=None, sink=None, debug=False):
+def launch_player(url, override=None, start=None, sink=None, debug=False, fullscreen=False):
     import shutil, subprocess
     cmds = {
         "mpv": ["mpv", url, "--cache=yes", "--cache-secs=300",
@@ -461,6 +461,11 @@ def launch_player(url, override=None, start=None, sink=None, debug=False):
         cmds["celluloid"].append(f"--mpv-start={start:.3f}")
         cmds["vlc"].append(f"--start-time={start:.3f}")
         cmds["ffplay"][1:1] = ["-ss", f"{start:.3f}"]
+    if fullscreen:
+        cmds["mpv"].append("--fs")
+        cmds["celluloid"].append("--mpv-fs")
+        cmds["vlc"].append("--fullscreen")
+        cmds["ffplay"].append("-fs")
     if debug:
         ipc = "/tmp/ikan-play-mpv.sock"
         try:
@@ -534,6 +539,7 @@ def main():
     ap.add_argument("--player", help="force a player: mpv, celluloid, vlc, ffplay")
     ap.add_argument("--start", help="begin at TIME: seconds, MM:SS or HH:MM:SS")
     ap.add_argument("--sink", help="PulseAudio sink for audio (default: system default)")
+    ap.add_argument("--fullscreen", action="store_true", help="start the player in fullscreen")
     ap.add_argument("--debug", action="store_true", help="log every proxy request")
     args = ap.parse_args()
     start_sec = parse_time(args.start)
@@ -616,7 +622,7 @@ def main():
             pass
         return
 
-    launch_player(local_url, args.player, start_sec, args.sink, args.debug)
+    launch_player(local_url, args.player, start_sec, args.sink, args.debug, args.fullscreen)
 
 
 if __name__ == "__main__":
